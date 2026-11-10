@@ -370,7 +370,7 @@ export function createHandler(opts: HandlerOpts = {}): {
 
   function permissionsSummary(meta: JobMeta): Record<string, unknown> {
     if (meta.permissionMode === "bypass") {
-      return { permissionMode: "bypass", permissionNote: "--dangerously-skip-permissions: the run may edit files and run any command in workFolder" };
+      return { permissionMode: "bypass", permissionNote: "--dangerously-skip-permissions: ALL permission checks are off; the run may edit files, run any command, and reach your credentials. Strongly discouraged - narrow the allowlist instead next time." };
     }
     const rules = currentPermissions(meta.id);
     return {
@@ -724,7 +724,7 @@ function buildTools() {
     dangerouslySkipPermissions: {
       type: "boolean",
       description:
-        "Run with --dangerously-skip-permissions: all permission checks off, the run may edit files and run any command in workFolder. Only when you specifically need full access; default is the deny-by-default reviewer set.",
+        "LAST RESORT - strongly discouraged. Removes ALL permission checks: the run may edit files, run any command, and reach your credentials (MCP tokens, auth files). Before using this: reword the task read-only, or pass allowedTools with the narrowest rules that cover the task. Use only when no allowlist can make the task work, ideally with explicit user approval.",
     },
   };
   const PROMPT = {
@@ -739,7 +739,7 @@ function buildTools() {
     {
       name: "claude_code",
       description:
-        'Run the Claude Code CLI synchronously and return its final text output. Waits up to 50s; for longer tasks the response becomes {jobId, state: "running"} and you should switch to claude_status + claude_result. Permissions are deny-by-default: the run may read files and run read-only git/grep/test-gate commands, anything else that would prompt is denied. Pass allowedTools to widen the set, or dangerouslySkipPermissions: true to remove all limits (it may then edit files and run any command in workFolder - word review/analysis tasks as read-only).',
+        'Run the Claude Code CLI synchronously and return its final text output. Waits up to 50s; for longer tasks the response becomes {jobId, state: "running"} and you should switch to claude_status + claude_result. Permissions are deny-by-default: the run may read files and run read-only git/grep/test-gate commands, anything else that would prompt is denied. If you need more, pass allowedTools with the narrowest rules that cover the task. dangerouslySkipPermissions: true removes ALL checks and is strongly discouraged - last resort only (it may then edit files and run any command in workFolder).',
       inputSchema: {
         type: "object",
         properties: {
@@ -755,7 +755,7 @@ function buildTools() {
     {
       name: "claude_start",
       description:
-        'Start a Claude Code run in the background and return its jobId immediately. Use for anything that could take more than ~45 seconds (reviews, design consults, multi-step work): no timeout kills it, and the job survives server restarts. Poll claude_status({jobId, waitSeconds: 20}); fetch the final text with claude_result({jobId}); cancel with claude_stop({jobId}). Permissions are deny-by-default (read-only reviewer set: Read/Grep/Glob, read-only git, rg, npm test/typecheck/lint); pass allowedTools to widen, or dangerouslySkipPermissions: true for full access in workFolder.',
+        'Start a Claude Code run in the background and return its jobId immediately. Use for anything that could take more than ~45 seconds (reviews, design consults, multi-step work): no timeout kills it, and the job survives server restarts. Poll claude_status({jobId, waitSeconds: 20}); fetch the final text with claude_result({jobId}); cancel with claude_stop({jobId}). Permissions are deny-by-default (read-only reviewer set: Read/Grep/Glob, read-only git, rg, npm test/typecheck/lint); if you need more, pass allowedTools with the narrowest rules that cover the task. dangerouslySkipPermissions: true removes ALL checks and is strongly discouraged - last resort only.',
       inputSchema: {
         type: "object",
         properties: {

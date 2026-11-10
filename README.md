@@ -96,7 +96,10 @@ Both tools accept:
 - `allowedTools: string[]` - replaces the default set entirely (claude
   permission rules, space-`*` means prefix match, e.g. `"Bash(git diff *)"`).
 - `dangerouslySkipPermissions: true` - the old behavior: `--dangerously-skip-permissions`,
-  all checks off. Explicit per-call opt-in only.
+  all checks off. **Strongly discouraged**: prefer narrowing `allowedTools`, or
+  rewording the task read-only. Use only when no allowlist can make the task
+  work, ideally with explicit user approval; the run can then edit files and
+  reach your credentials (MCP tokens, auth files).
 
 The effective set is recorded in the job's `request.json`, reported by
 `claude_start` (as `permissionMode`/`allowedTools`) and included in every
@@ -111,6 +114,8 @@ next layer.
 
 - The reviewer set is deliberately read-only-ish; word review/analysis tasks
   as read-only anyway, and widen `allowedTools` only when a task needs it.
+  `dangerouslySkipPermissions` is a last resort - the tool descriptions and
+  the bypass status read-back say so to the model at call time.
 - Trusted-session tool by design (Vikunja ticket 154 scope note): the
   endgame is denying bash globally and routing delegation through MCP
   surfaces; agent-facing use would need a sanitized oracle bridge first.
