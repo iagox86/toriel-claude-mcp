@@ -1,0 +1,14 @@
+{
+  "name": "toriel-claude-mcp",
+  "version": "0.1.0",
+  "description": "MCP server wrapping the Claude Code CLI: synchronous tool for short calls, asynchronous job tools (start/status/result/stop/list) for long ones. No shell interpolation, no dependencies.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test test/*.test.ts"
+  }
+}
