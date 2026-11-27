@@ -16,7 +16,20 @@ export interface RpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
-export type RpcHandler = (method: string, params: unknown) => Promise<unknown> | unknown;
+/**
+ * What a tools/call handler gets besides its params: the caller's progress token (from params._meta, when the client asked
+ * for progress) and a way to send it notifications/progress. pi's MCP client re-arms its request timeout on every progress
+ * notification, so a handler that reports progress can wait longer than the client's timeout.
+ */
+export interface CallContext {
+  progressToken?: string | number;
+  progress(progress: number, message?: string): void;
+}
+
+export type RpcHandler = (method: string, params: unknown, ctx?: CallContext) => Promise<unknown> | unknown;
+
+/** Writes one JSON-RPC message (a notification) to the client. */
+export type Notify = (message: Record<string, unknown>) => void;
 
 const PROTOCOL_VERSION = "2025-06-18";
 
@@ -33,6 +46,7 @@ export function handleRpcMessage(
   raw: string,
   handler: RpcHandler,
   serverInfo: ServerInfo,
+  notify?: Notify,
 ): Promise<RpcResponse | null> {
   let request: RpcRequest;
   try {
@@ -57,7 +71,7 @@ export function handleRpcMessage(
   }
 
   return Promise.resolve()
-    .then(() => dispatch(request, handler, serverInfo))
+    .then(() => dispatch(request, handler, serverInfo, notify))
     .then((result) => ({ jsonrpc: "2.0" as const, id: request.id!, result }))
     .catch((err: unknown) => {
       if (err instanceof RpcError) {
@@ -83,7 +97,23 @@ export class RpcError extends Error {
   }
 }
 
-async function dispatch(request: RpcRequest, handler: RpcHandler, serverInfo: ServerInfo): Promise<unknown> {
+/** The progress token a request carries in params._meta, if any. */
+function progressTokenOf(params: unknown): string | number | undefined {
+  if (typeof params !== "object" || params === null) {
+    return undefined;
+  }
+  const meta = (params as { _meta?: unknown })._meta;
+  if (typeof meta !== "object" || meta === null) {
+    return undefined;
+  }
+  const token = (meta as { progressToken?: unknown }).progressToken;
+  if (typeof token === "string" || typeof token === "number") {
+    return token;
+  }
+  return undefined;
+}
+
+async function dispatch(request: RpcRequest, handler: RpcHandler, serverInfo: ServerInfo, notify?: Notify): Promise<unknown> {
   switch (request.method) {
     case "initialize": {
       const params = (request.params ?? {}) as { protocolVersion?: unknown };
@@ -99,8 +129,23 @@ async function dispatch(request: RpcRequest, handler: RpcHandler, serverInfo: Se
       return {};
     case "tools/list":
       return handler("tools/list", request.params ?? {});
-    case "tools/call":
-      return handler("tools/call", request.params ?? {});
+    case "tools/call": {
+      const progressToken = notify ? progressTokenOf(request.params) : undefined;
+      const ctx: CallContext = {
+        progressToken,
+        progress: (progress, message) => {
+          if (progressToken === undefined || !notify) {
+            return;
+          }
+          notify({
+            jsonrpc: "2.0",
+            method: "notifications/progress",
+            params: { progressToken, progress, ...(message !== undefined ? { message } : {}) },
+          });
+        },
+      };
+      return handler("tools/call", request.params ?? {}, ctx);
+    }
     default:
       throw new RpcError(ERR_METHOD_NOT_FOUND, `method not found: ${request.method}`);
   }
@@ -127,7 +172,10 @@ export async function serve(
       const line = buffer.slice(0, newline).trim();
       buffer = buffer.slice(newline + 1);
       if (line) {
-        const write = handleRpcMessage(line, handler, serverInfo).then((response) => {
+        const notify: Notify = (message) => {
+          output.write(JSON.stringify(message) + "\n");
+        };
+        const write = handleRpcMessage(line, handler, serverInfo, notify).then((response) => {
           if (response) {
             output.write(JSON.stringify(response) + "\n");
           }

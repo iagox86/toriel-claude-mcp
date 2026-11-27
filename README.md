@@ -26,8 +26,12 @@ finishes. No pi-side timeout can kill the underlying run.
 ```
 
 `timeout` is pi's per-request cap in seconds and only bounds individual tool
-calls (sync runs and status long-polls); a background job keeps running no
-matter what happens to the session or the server.
+calls (sync runs and status waits); a background job keeps running no
+matter what happens to the session or the server. A `claude_status` wait can
+run far longer than it: while waiting, the server sends
+`notifications/progress` every 15s, and pi's client re-arms its request
+timeout on each one. A client that sends no progress token is capped at 20s
+per wait.
 
 ## Tools
 
@@ -35,7 +39,7 @@ matter what happens to the session or the server.
 | --- | --- |
 | `claude_code` | synchronous run; waits up to 50s, then hands off (`{jobId, state: "running"}`) so callers that ignore the async tools still survive |
 | `claude_start` | spawn a background job, returns `{jobId}` immediately; `label` and `timeoutSeconds` (default 1800, max 7200) optional |
-| `claude_status` | long-poll a job (`waitSeconds` 0-20): state, elapsed/remaining, output size, last 2KB of output |
+| `claude_status` | wait for a job (`waitSeconds` 0-1800, 600 recommended; returns as soon as it ends): state, elapsed/remaining, output size, and the last 2KB of output once it has ended (`tail: true` for it while running) |
 | `claude_result` | full final output of a finished job (2MB cap); errors while still running |
 | `claude_stop` | SIGTERM the job's process group, SIGKILL after a grace period |
 | `claude_list` | recent jobs, newest first - recovers jobIds after context loss |
@@ -43,8 +47,12 @@ matter what happens to the session or the server.
 Recommended loop for anything that could take more than ~45 seconds:
 
 ```
-claude_start -> claude_status({jobId, waitSeconds: 20}) ... -> claude_result({jobId})
+claude_start -> claude_status({jobId, waitSeconds: 600}) -> claude_result({jobId})
 ```
+
+One `claude_status` call usually covers a whole review; repeat it only if it
+comes back still `running`. Each call is a model turn that re-sends the
+conversation, so a few long waits are much cheaper than many short polls.
 
 ## Job states
 

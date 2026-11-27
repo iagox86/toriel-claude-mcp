@@ -61,7 +61,7 @@ function isErr(result: ToolResult): boolean {
   return result.isError === true;
 }
 
-function newHandler(opts: { cli: string; syncWaitMs?: number; killGraceMs?: number; maxRunningJobs?: number }) {
+function newHandler(opts: { cli: string; syncWaitMs?: number; killGraceMs?: number; maxRunningJobs?: number; progressIntervalMs?: number }) {
   const stateDir = path.join(tmpDir(), "state");
   const { handle, stopAll } = createHandler({
     stateDir,
@@ -69,6 +69,7 @@ function newHandler(opts: { cli: string; syncWaitMs?: number; killGraceMs?: numb
     syncWaitMs: opts.syncWaitMs ?? 300,
     killGraceMs: opts.killGraceMs ?? 300,
     maxRunningJobs: opts.maxRunningJobs ?? 8,
+    progressIntervalMs: opts.progressIntervalMs,
   });
   return { handle, stopAll, stateDir };
 }
@@ -196,7 +197,7 @@ test("schema violations return invalid params", async () => {
   try {
     const noPrompt = await raw(1, "tools/call", { name: "claude_start", arguments: {} }, handle);
     assert.equal(noPrompt?.error?.code, -32602);
-    const badWait = await raw(2, "tools/call", { name: "claude_status", arguments: { jobId: "j-x-aabbcc", waitSeconds: 500 } }, handle);
+    const badWait = await raw(2, "tools/call", { name: "claude_status", arguments: { jobId: "j-x-aabbcc", waitSeconds: 5000 } }, handle);
     assert.equal(badWait?.error?.code, -32602);
     const unknown = await call(handle, "claude_frobnicate", {});
     assert.ok(isErr(unknown));
@@ -429,6 +430,68 @@ test("initialize and ping work through the standard dispatch", async () => {
     assert.equal((init?.result as { serverInfo: { name: string } }).serverInfo.name, SERVER_INFO.name);
     const ping = await raw(2, "ping", {}, handle);
     assert.deepEqual(ping?.result, {});
+  } finally {
+    stopAll();
+  }
+});
+
+// A status call the way pi makes it: with a progress token in params._meta, and a notify sink for the server's notifications.
+async function callWithProgress(handle: RpcHandler, name: string, args: unknown, notes: Array<Record<string, unknown>>): Promise<ToolResult> {
+  const response = await handleRpcMessage(
+    JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args, _meta: { progressToken: 7 } } }),
+    handle,
+    SERVER_INFO,
+    (message) => notes.push(message),
+  );
+  assert.ok(response?.result, `no result for ${name}`);
+  return response.result as ToolResult;
+}
+
+test("claude_status waits past 20s for a client that sent a progress token, reporting progress meanwhile, and returns when the job ends", async () => {
+  const base = tmpDir();
+  const slow = writeMock(base, "slow-cli", "sleep 1.5; echo finished");
+  const { handle, stopAll } = newHandler({ cli: slow, progressIntervalMs: 200 });
+  try {
+    const { jobId } = payload(await call(handle, "claude_start", { prompt: "go" }));
+    const notes: Array<Record<string, unknown>> = [];
+    const started = Date.now();
+    const status = payload(await callWithProgress(handle, "claude_status", { jobId, waitSeconds: 600 }, notes));
+    assert.ok(Date.now() - started < 10_000, "it answered when the job ended, not after the full wait");
+    assert.equal(status.state, "done");
+    assert.match(String(status.outputTail), /finished/, "an ended job carries its output tail");
+    assert.ok(notes.length >= 2, `progress was reported while waiting (${notes.length} notifications)`);
+    const first = notes[0] as { method: string; params: { progressToken: unknown; progress: number; message: string } };
+    assert.equal(first.method, "notifications/progress");
+    assert.equal(first.params.progressToken, 7);
+    assert.match(first.params.message, /still running/);
+    const progress = notes.map((n) => (n.params as { progress: number }).progress);
+    assert.deepEqual(progress, [...progress].sort((a, b) => a - b), "progress never goes down");
+  } finally {
+    stopAll();
+  }
+});
+
+test("claude_status leaves the output tail out while the job runs unless asked, and caps the wait for a client without a progress token", async () => {
+  const { sleeper } = mockSetup(tmpDir());
+  const { handle, stopAll } = newHandler({ cli: sleeper });
+  try {
+    const { jobId } = payload(await call(handle, "claude_start", { prompt: "slow" }));
+    const quiet = payload(await call(handle, "claude_status", { jobId }));
+    assert.equal(quiet.state, "running");
+    assert.equal("outputTail" in quiet, false, "a running job's poll carries no tail");
+    assert.equal(typeof quiet.outputBytes, "number");
+    const asked = payload(await call(handle, "claude_status", { jobId, tail: true }));
+    assert.equal("outputTail" in asked, true);
+    const badTail = await raw(3, "tools/call", { name: "claude_status", arguments: { jobId, tail: "yes" } }, handle);
+    assert.equal(badTail?.error?.code, -32602);
+    // no progress token: a long wait is cut to 20s, and the answer says so (timed with a stop so the test stays short)
+    setTimeout(() => {
+      void call(handle, "claude_stop", { jobId });
+    }, 300);
+    const capped = payload(await call(handle, "claude_status", { jobId, waitSeconds: 600 }));
+    assert.notEqual(capped.state, "running");
+    const again = payload(await call(handle, "claude_status", { jobId, waitSeconds: 600 }));
+    assert.match(String(again.note), /capped at 20s/);
   } finally {
     stopAll();
   }

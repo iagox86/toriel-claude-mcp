@@ -27,7 +27,7 @@ import {
   writeMetaAtomic,
   type JobMeta,
 } from "./jobs.ts";
-import { invalidParams, type RpcHandler } from "./protocol.ts";
+import { type CallContext, invalidParams, type RpcHandler } from "./protocol.ts";
 
 export interface HandlerOpts {
   stateDir?: string;
@@ -36,6 +36,7 @@ export interface HandlerOpts {
   killGraceMs?: number; // SIGTERM -> SIGKILL delay on stop/timeout
   maxRunningJobs?: number;
   now?: () => number; // injectable clock for tests
+  progressIntervalMs?: number; // how often a long claude_status wait reports progress (tests shorten it)
 }
 
 interface RegistryEntry {
@@ -46,6 +47,12 @@ interface RegistryEntry {
 }
 
 const POLL_INTERVAL_MS = 250;
+/** The longest claude_status wait for a client that sent no progress token: it may time the request out (pi's default is 60s). */
+const SHORT_WAIT_MAX_SECONDS = 20;
+/** The longest claude_status wait when the client sent a progress token: progress notifications keep its request alive. */
+const LONG_WAIT_MAX_SECONDS = 1800;
+/** What the notes and descriptions recommend per claude_status call. */
+const RECOMMENDED_WAIT_SECONDS = 600;
 const DEFAULT_TIMEOUT_SECONDS = 1800;
 const RESULT_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -59,6 +66,8 @@ export function createHandler(opts: HandlerOpts = {}): {
   const maxRunningJobs = opts.maxRunningJobs ?? 8;
   const now = opts.now ?? (() => Date.now());
   const pinnedCli = opts.cliPath;
+  // well under pi's per-request timeout (60s by default), which every progress notification re-arms
+  const progressIntervalMs = opts.progressIntervalMs ?? 15_000;
 
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   pruneJobs(stateDir, now());
@@ -358,12 +367,18 @@ export function createHandler(opts: HandlerOpts = {}): {
     return { meta };
   }
 
-  async function pollUntilSettled(id: string, waitMs: number): Promise<JobMeta> {
+  /** Wait up to `waitMs` for the job to settle; `onTick` (if given) is called about every progressIntervalMs while it runs. */
+  async function pollUntilSettled(id: string, waitMs: number, onTick?: (meta: JobMeta) => void): Promise<JobMeta> {
     const deadline = now() + waitMs;
+    let lastTick = now();
     let meta = loadJob(id).meta;
     while (meta.state === "running" && now() < deadline) {
       await sleep(Math.min(POLL_INTERVAL_MS, deadline - now()));
       meta = loadJob(id).meta;
+      if (onTick && meta.state === "running" && now() - lastTick >= progressIntervalMs) {
+        lastTick = now();
+        onTick(meta);
+      }
     }
     return loadJob(id).meta;
   }
@@ -393,7 +408,8 @@ export function createHandler(opts: HandlerOpts = {}): {
     }
   }
 
-  function statusSnapshot(dir: string, meta: JobMeta): Record<string, unknown> {
+  /** A job's status; the output tail only once it has ended or when asked for (`withTail`), since a poll re-sends it every time. */
+  function statusSnapshot(dir: string, meta: JobMeta, withTail: boolean): Record<string, unknown> {
     const nowMs = now();
     const startedMs = Date.parse(meta.startedAt);
     const output = tailFile(path.join(dir, "output.txt"), TAIL_BYTES);
@@ -409,7 +425,7 @@ export function createHandler(opts: HandlerOpts = {}): {
       secondsRemaining:
         meta.state === "running" ? Math.max(0, Math.round((meta.deadline - nowMs) / 1000)) : 0,
       outputBytes: output.size,
-      outputTail: output.tail,
+      ...(withTail || meta.state !== "running" ? { outputTail: output.tail } : {}),
     };
     if (meta.state === "failed" || meta.state === "timeout" || meta.state === "stopped" || meta.state === "interrupted") {
       const stderr = tailFile(path.join(dir, "stderr.txt"), STDERR_TAIL_BYTES);
@@ -425,7 +441,7 @@ export function createHandler(opts: HandlerOpts = {}): {
 
   const tools = buildTools();
 
-  const handler: RpcHandler = (method, params) => {
+  const handler: RpcHandler = (method, params, ctx) => {
     if (method === "tools/list") {
       return { tools };
     }
@@ -447,7 +463,7 @@ export function createHandler(opts: HandlerOpts = {}): {
       case "claude_start":
         return handleStart(args);
       case "claude_status":
-        return handleStatus(args);
+        return handleStatus(args, ctx);
       case "claude_result":
         return handleResult(args);
       case "claude_stop":
@@ -483,7 +499,7 @@ export function createHandler(opts: HandlerOpts = {}): {
               {
                 jobId: id,
                 state: "running",
-                note: `claude_code waited ${Math.round(syncWaitMs / 1000)}s without finishing; the run continues in the background. Poll claude_status({jobId, waitSeconds: 20}) until state is not "running", then claude_result({jobId}) for the full text.`,
+                note: `claude_code waited ${Math.round(syncWaitMs / 1000)}s without finishing; the run continues in the background. Call claude_status({jobId, waitSeconds: 600}): it waits until the job ends (or 10 minutes pass), then call claude_result({jobId}) for the full text.`,
               },
               null,
               2,
@@ -512,7 +528,7 @@ export function createHandler(opts: HandlerOpts = {}): {
               state: meta.state,
               startedAt: meta.startedAt,
               ...permissionsSummary(meta),
-              note: "Poll claude_status({jobId, waitSeconds: 20}) until state is not \"running\", then claude_result({jobId}) for the full text.",
+              note: "Call claude_status({jobId, waitSeconds: 600}): it waits until the job ends (or 10 minutes pass), then call claude_result({jobId}) for the full text.",
             },
             null,
             2,
@@ -522,14 +538,23 @@ export function createHandler(opts: HandlerOpts = {}): {
     };
   }
 
-  async function handleStatus(args: Record<string, unknown>): Promise<unknown> {
+  async function handleStatus(args: Record<string, unknown>, ctx?: CallContext): Promise<unknown> {
     const id = requireJobId(args);
     let waitSeconds = 0;
     if (args.waitSeconds !== undefined) {
-      if (typeof args.waitSeconds !== "number" || !Number.isInteger(args.waitSeconds) || args.waitSeconds < 0 || args.waitSeconds > 20) {
-        throw invalidParams("waitSeconds must be an integer between 0 and 20");
+      if (typeof args.waitSeconds !== "number" || !Number.isInteger(args.waitSeconds) || args.waitSeconds < 0 || args.waitSeconds > LONG_WAIT_MAX_SECONDS) {
+        throw invalidParams(`waitSeconds must be an integer between 0 and ${LONG_WAIT_MAX_SECONDS}`);
       }
       waitSeconds = args.waitSeconds;
+    }
+    if (args.tail !== undefined && typeof args.tail !== "boolean") {
+      throw invalidParams("tail must be a boolean");
+    }
+    // without a progress token nothing keeps the client's request alive, so a long wait could time it out
+    const canWaitLong = ctx?.progressToken !== undefined;
+    const capped = !canWaitLong && waitSeconds > SHORT_WAIT_MAX_SECONDS;
+    if (capped) {
+      waitSeconds = SHORT_WAIT_MAX_SECONDS;
     }
     let dir: string;
     try {
@@ -539,13 +564,21 @@ export function createHandler(opts: HandlerOpts = {}): {
     }
     let meta: JobMeta;
     try {
-      await pollUntilSettled(id, waitSeconds * 1000);
+      const started = now();
+      await pollUntilSettled(id, waitSeconds * 1000, (m) => {
+        const waited = Math.round((now() - started) / 1000);
+        ctx?.progress(waited, `Claude job ${m.id} still running (waited ${waited}s)`);
+      });
       meta = loadJob(id).meta;
     } catch (err) {
       return errorResult((err as Error).message);
     }
+    const snapshot = statusSnapshot(dir, meta, args.tail === true);
+    if (capped) {
+      snapshot.note = `this client sent no progress token, so the wait was capped at ${SHORT_WAIT_MAX_SECONDS}s`;
+    }
     return {
-      content: [{ type: "text", text: JSON.stringify(statusSnapshot(dir, meta), null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }],
     };
   }
 
@@ -557,7 +590,7 @@ export function createHandler(opts: HandlerOpts = {}): {
       const { meta } = loadJob(id);
       if (meta.state === "running") {
         return errorResult(
-          `job ${id} is still running; poll claude_status({jobId: "${id}", waitSeconds: 20}) first`,
+          `job ${id} is still running; wait for it with claude_status({jobId: "${id}", waitSeconds: 600}) first`,
         );
       }
       return formatFinal(dir, meta);
@@ -755,7 +788,7 @@ function buildTools() {
     {
       name: "claude_start",
       description:
-        'Start a Claude Code run in the background and return its jobId immediately. Use for anything that could take more than ~45 seconds (reviews, design consults, multi-step work): no timeout kills it, and the job survives server restarts. Poll claude_status({jobId, waitSeconds: 20}); fetch the final text with claude_result({jobId}); cancel with claude_stop({jobId}). Permissions are deny-by-default (read-only reviewer set: Read/Grep/Glob, read-only git, rg, npm test/typecheck/lint); if you need more, pass allowedTools with the narrowest rules that cover the task. dangerouslySkipPermissions: true removes ALL checks and is strongly discouraged - last resort only.',
+        'Start a Claude Code run in the background and return its jobId immediately. Use for anything that could take more than ~45 seconds (reviews, design consults, multi-step work): no timeout kills it, and the job survives server restarts. Wait for it with claude_status({jobId, waitSeconds: 600}) (one call usually covers a whole review); fetch the final text with claude_result({jobId}); cancel with claude_stop({jobId}). Permissions are deny-by-default (read-only reviewer set: Read/Grep/Glob, read-only git, rg, npm test/typecheck/lint); if you need more, pass allowedTools with the narrowest rules that cover the task. dangerouslySkipPermissions: true removes ALL checks and is strongly discouraged - last resort only.',
       inputSchema: {
         type: "object",
         properties: {
@@ -779,14 +812,18 @@ function buildTools() {
     {
       name: "claude_status",
       description:
-        "Long-poll a background Claude job: returns state (running | done | failed | timeout | stopped | interrupted), elapsed and remaining seconds, output size and the last 2KB of output. Recommended loop: waitSeconds: 20 per call until state is not \"running\". Jobs left running by a server restart are reconciled here.",
+        "Wait for a background Claude job and report it: state (running | done | failed | timeout | stopped | interrupted), elapsed and remaining seconds, output size, and the last 2KB of output once the job has ended (tail: true asks for it while running). Use waitSeconds: 600: the call returns as soon as the job ends, so one call usually covers a whole review; repeat only if it comes back still running. Jobs left running by a server restart are reconciled here.",
       inputSchema: {
         type: "object",
         properties: {
           jobId: { type: "string", description: "Job id from claude_start (or claude_list)." },
           waitSeconds: {
             type: "integer",
-            description: "Wait up to this many seconds for the job to finish before answering (0-20, default 0).",
+            description: `Wait up to this many seconds for the job to finish before answering (0-${LONG_WAIT_MAX_SECONDS}, default 0; ${RECOMMENDED_WAIT_SECONDS} recommended). The server sends progress notifications while it waits, which keep the request alive; a client that sends no progress token is capped at ${SHORT_WAIT_MAX_SECONDS}.`,
+          },
+          tail: {
+            type: "boolean",
+            description: "Include the last 2KB of output even while the job is still running (default false: only once it has ended).",
           },
         },
         required: ["jobId"],
