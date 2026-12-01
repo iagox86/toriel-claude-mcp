@@ -2,7 +2,7 @@
 
 MCP stdio server wrapping the Claude Code CLI for pi sessions: a synchronous
 tool for short calls and asynchronous job tools for long ones. Zero
-dependencies, plain TypeScript run directly by node (>= 23.6).
+dependencies, plain TypeScript run directly by node (>= 22.18).
 
 ## Why
 
