@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/index.ts",
+    "build": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
     "test": "node --test test/*.test.ts"
   }
 }

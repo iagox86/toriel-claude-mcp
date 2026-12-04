@@ -2,7 +2,9 @@
 
 MCP stdio server wrapping the Claude Code CLI for pi sessions: a synchronous
 tool for short calls and asynchronous job tools for long ones. Zero
-dependencies, plain TypeScript run directly by node (>= 22.18).
+dependencies. From a checkout it runs `src/` as TypeScript directly under node
+(>= 22.18); an installed copy runs `dist/`, the same code as plain JavaScript
+(see Development).
 
 ## Why
 
@@ -134,8 +136,16 @@ next layer.
 
 ```sh
 npm test          # node --test, uses mock CLIs, no network
+npm run build     # rewrite dist/ from src/ (do this after changing src/)
 tsc -p .          # typecheck (node_modules symlinked from toriel)
 node scripts/consult.mjs short   # live sync check against the real CLI
 node scripts/consult.mjs perm    # live default-permissions probe (allow/deny)
 node scripts/consult.mjs         # live long-job check (minutes, real CLI)
 ```
+
+`dist/` is the same code as plain JavaScript, committed, for a copy installed under
+`node_modules` (toriel installs this server as a dependency): node refuses to strip
+types from any file there (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so an
+installed copy runs `dist/index.js`. After changing `src/`, run `npm run build`;
+`test/dist.test.ts` fails when `dist/` is stale, and runs the built server from a
+path under `node_modules`.
